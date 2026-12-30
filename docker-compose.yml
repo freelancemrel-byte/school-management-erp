@@ -1,0 +1,222 @@
+# School Management ERP — local / single-host stack.
+#
+#   cp .env.example .env        # REQUIRED: secrets have no compose defaults
+#   docker compose up --build
+#   docker compose exec api npx prisma migrate deploy
+#   docker compose exec api npm run db:seed
+#
+# Web: http://localhost:3000 (or http://localhost via nginx)
+# API: http://localhost:4000/api/v1   Swagger: http://localhost:4000/api/docs
+# MinIO console: http://localhost:9001 (localhost only)
+#
+# ============================================================================
+# SECURITY — READ BEFORE EXPOSING THIS STACK TO ANY NETWORK
+# * Secrets are env-required (${VAR:?error}): compose refuses to start
+#   without a .env. .env.example contains PUBLIC development values so the
+#   first local run works — they are known to anyone who has seen this repo.
+# * The secrets-guard service FAILS the stack if NODE_ENV=production while
+#   any secret still looks like a dev/example value. Generate real ones:
+#       openssl rand -hex 32        (JWT secrets, each different)
+#       openssl rand -base64 24     (Postgres / Redis / MinIO passwords)
+# * Postgres, Redis, MinIO, API and Web bind to 127.0.0.1 ONLY. nginx (:80)
+#   is the single public entry point. For production put TLS in front of
+#   nginx (see nginx/nginx.conf) and set NEXT_PUBLIC_API_URL=https://...
+#   before building the web image. Do not "fix" connectivity by rebinding
+#   the data services to 0.0.0.0.
+# ============================================================================
+
+services:
+  # One-shot guard: blocks silent production use of dev secrets.
+  secrets-guard:
+    image: redis:7-alpine # already pulled for the redis service; only /bin/sh is used
+    container_name: school-erp-secrets-guard
+    restart: "no"
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env - see .env.example}
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env - see .env.example}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env - see .env.example}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET in .env - see .env.example}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set JWT_REFRESH_SECRET in .env - see .env.example}
+      SEED_DEMO_PASSWORD: ${SEED_DEMO_PASSWORD:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        if [ "$$NODE_ENV" = "production" ]; then
+          fail=0
+          for name in POSTGRES_PASSWORD REDIS_PASSWORD MINIO_ROOT_PASSWORD JWT_ACCESS_SECRET JWT_REFRESH_SECRET SEED_DEMO_PASSWORD; do
+            eval "value=\$$$$name"
+            case "$$value" in
+              *dev*|*change*|*Change*|*example*|*placeholder*|minioadmin*)
+                echo "FATAL: $$name still has a development/example value but NODE_ENV=production." >&2
+                echo "Generate a real secret (openssl rand -hex 32) and put it in .env." >&2
+                fail=1 ;;
+            esac
+            if [ -n "$$value" ] && [ "$${#value}" -lt 16 ] && [ "$$name" != "SEED_DEMO_PASSWORD" ]; then
+              echo "FATAL: $$name is shorter than 16 characters (NODE_ENV=production)." >&2
+              fail=1
+            fi
+          done
+          if [ "$$JWT_ACCESS_SECRET" = "$$JWT_REFRESH_SECRET" ]; then
+            echo "FATAL: JWT_ACCESS_SECRET and JWT_REFRESH_SECRET must differ." >&2
+            fail=1
+          fi
+          [ "$$fail" = "0" ] || exit 1
+          echo "secrets-guard: production secrets OK"
+        else
+          echo "secrets-guard: NODE_ENV=$$NODE_ENV (dev secrets allowed, localhost binds only)"
+        fi
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: school-erp-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-school_erp}
+      POSTGRES_USER: ${POSTGRES_USER:-school_erp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env - see .env.example}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-school_erp} -d ${POSTGRES_DB:-school_erp}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+
+  redis:
+    image: redis:7-alpine
+    container_name: school-erp-redis
+    restart: unless-stopped
+    # Password-protected even though localhost-bound (defence in depth:
+    # other local processes / SSRF should not get an unauthenticated Redis).
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env - see .env.example}
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  minio:
+    # TODO(prod): pin to a verified release tag/digest
+    # (minio/minio:RELEASE.<date>T<time>Z) after testing the pull; `latest`
+    # is kept only because an unverified pin would break the first run.
+    image: minio/minio:latest
+    container_name: school-erp-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env - see .env.example}
+    ports:
+      - "127.0.0.1:${MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 10s
+
+  api:
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile
+    container_name: school-erp-api
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      PORT: "4000"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-school_erp}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-school_erp}?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD:?set REDIS_PASSWORD in .env}@redis:6379
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET in .env}
+      JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?set JWT_REFRESH_SECRET in .env}
+      JWT_ACCESS_TTL: ${JWT_ACCESS_TTL:-15m}
+      JWT_REFRESH_TTL: ${JWT_REFRESH_TTL:-7d}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000,http://localhost}
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET: ${S3_BUCKET:-school-erp}
+      S3_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      S3_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in .env}
+      S3_FORCE_PATH_STYLE: "true"
+    ports:
+      - "127.0.0.1:${API_PORT:-4000}:4000"
+    depends_on:
+      secrets-guard:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/api/v1/health >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+      args:
+        # NEXT_PUBLIC_* is inlined at build time. For production set this to
+        # your public API URL (e.g. https://erp.example.com/api/v1) and rebuild.
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000/api/v1}
+    container_name: school-erp-web
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-development}
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4000/api/v1}
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    depends_on:
+      - api
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/login >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: school-erp-nginx
+    restart: unless-stopped
+    # The ONLY service published on all interfaces. Terminate TLS in front
+    # of / inside nginx for production (see nginx/nginx.conf).
+    ports:
+      - "${NGINX_PORT:-80}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - web
+      - api
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  postgres-data:
+  redis-data:
+  minio-data:

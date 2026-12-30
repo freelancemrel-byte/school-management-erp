@@ -1,0 +1,80 @@
+export interface ResourceDef {
+  delegate: string;
+  fields: string[];
+  searchFields: string[];
+  softDelete: boolean;
+  schoolScoped: boolean;
+  include?: Record<string, unknown>;
+}
+
+const f = (s: string) => s.split(' ').filter(Boolean);
+const def = (delegate: string, fields: string, search: string, opts: Partial<ResourceDef> = {}): ResourceDef => ({
+  delegate, fields: f(fields), searchFields: f(search), softDelete: true, schoolScoped: true, ...opts,
+});
+
+export const RESOURCE_REGISTRY: Record<string, ResourceDef> = {
+  'schools': def('school', 'name code email phone address city state country postalCode logoUrl website currency timezone isActive', 'name code email city', { schoolScoped: false }),
+  'academic-years': def('academicYear', 'schoolId name startDate endDate isCurrent', 'name'),
+  'terms': def('term', 'schoolId academicYearId name startDate endDate isCurrent', 'name'),
+  'users': def('user', 'schoolId roleId email firstName lastName phone avatarUrl status mustChangePassword', 'email firstName lastName phone', { include: { role: { select: { id: true, name: true, displayName: true } } } }),
+  'roles': def('role', 'name displayName description isSystem', 'name displayName', { schoolScoped: false, include: { rolePermissions: { include: { permission: true } } } }),
+  'permissions': def('permission', 'name description group', 'name group', { schoolScoped: false, softDelete: false }),
+  'students': def('student', 'schoolId userId classId sectionId admissionNumber rollNumber firstName lastName email phone gender dateOfBirth bloodGroup address city admissionDate status photoUrl', 'firstName lastName admissionNumber rollNumber email phone', { include: { class: true, section: true, parents: { include: { parent: true } } } }),
+  'parents': def('parent', 'schoolId userId firstName lastName email phone relation occupation address', 'firstName lastName email phone', { include: { students: { include: { student: true } } } }),
+  'parent-students': def('parentStudent', 'schoolId parentId studentId relation isPrimary', 'relation', { softDelete: false, include: { parent: true, student: true } }),
+  'teachers': def('teacher', 'schoolId userId departmentId employeeCode firstName lastName email phone gender dateOfBirth qualification specialization joiningDate salary address status', 'firstName lastName email employeeCode specialization', { include: { department: true } }),
+  'employees': def('employee', 'schoolId userId departmentId employeeCode firstName lastName email phone gender dateOfBirth designation joiningDate salary address status', 'firstName lastName email employeeCode designation', { include: { department: true } }),
+  'departments': def('department', 'schoolId name code description headEmployeeId', 'name code'),
+  'classes': def('class', 'schoolId academicYearId name level description', 'name', { include: { sections: true } }),
+  'sections': def('section', 'schoolId classId name capacity classTeacherId roomNumber', 'name roomNumber', { include: { class: true } }),
+  'subjects': def('subject', 'schoolId departmentId name code description', 'name code', { include: { department: true } }),
+  'class-subjects': def('classSubject', 'schoolId classId subjectId teacherId periodsPerWeek', '', { include: { class: true, subject: true, teacher: true } }),
+  'enrollments': def('enrollment', 'schoolId studentId classId sectionId academicYearId rollNumber status enrolledAt', 'rollNumber status', { include: { student: true, class: true, section: true } }),
+  'attendance': def('attendance', 'schoolId studentId classId sectionId date status remarks markedById', 'status remarks', { include: { student: true } }),
+  'staff-attendance': def('staffAttendance', 'schoolId employeeId teacherId userId date status checkIn checkOut remarks', 'status remarks'),
+  'leave-requests': def('leaveRequest', 'schoolId userId employeeId teacherId studentId type startDate endDate reason status approvedById rejectionReason', 'type reason status'),
+  'timetables': def('timetable', 'schoolId classId sectionId academicYearId name isActive', 'name', { include: { class: true, section: true, entries: { include: { teacher: true }, orderBy: [{ dayOfWeek: 'asc' }, { period: 'asc' }] } } }),
+  'timetable-entries': def('timetableEntry', 'schoolId timetableId classId sectionId subjectId teacherId dayOfWeek period startTime endTime roomNumber', 'roomNumber', { include: { teacher: true, timetable: true } }),
+  'examinations': def('examination', 'schoolId academicYearId termId classId name type startDate endDate status', 'name type status', { include: { schedules: { include: { subject: true } } } }),
+  'exam-schedules': def('examSchedule', 'schoolId examinationId subjectId classId date startTime endTime maxMarks passingMarks roomNumber', 'roomNumber', { include: { subject: true, examination: true } }),
+  'marks': def('mark', 'schoolId examinationId studentId subjectId marksObtained maxMarks grade remarks isAbsent', 'grade remarks', { include: { student: true, subject: true } }),
+  'results': def('result', 'schoolId examinationId studentId totalMarks maxTotalMarks percentage grade rank status remarks', 'grade status', { include: { student: true, examination: true } }),
+  'grade-scales': def('gradeScale', 'schoolId name grade minPercentage maxPercentage gradePoint remarks', 'name grade'),
+  'fee-structures': def('feeStructure', 'schoolId academicYearId classId name description frequency isActive', 'name frequency', { include: { items: true, class: true } }),
+  'fee-items': def('feeItem', 'schoolId feeStructureId name amount isOptional', 'name'),
+  'invoices': def('invoice', 'schoolId studentId feeStructureId invoiceNumber issueDate dueDate subtotal discount tax total amountPaid status notes', 'invoiceNumber status', { include: { student: true, items: true, payments: true } }),
+  'invoice-items': def('invoiceItem', 'schoolId invoiceId name quantity unitAmount amount', 'name', { softDelete: false }),
+  'payments': def('payment', 'schoolId invoiceId studentId amount method status reference idempotencyKey gateway gatewayPaymentId paidAt notes', 'reference status gateway', { include: { invoice: true } }),
+  'refunds': def('refund', 'schoolId paymentId invoiceId amount reason status', 'reason status'),
+  'expenses': def('expense', 'schoolId category title amount date vendor paymentMethod description approvedById status', 'category title vendor'),
+  'payrolls': def('payroll', 'schoolId month year status totalGross totalDeductions totalNet generatedAt', 'status', { include: { payslips: true } }),
+  'payslips': def('payslip', 'schoolId payrollId employeeId teacherId employeeName basicSalary allowances deductions grossPay netPay status', 'employeeName status'),
+  'homework': def('homework', 'schoolId classId sectionId subjectId teacherId title description dueDate attachmentUrl', 'title description', { include: { class: true, subject: true } }),
+  'assignments': def('assignment', 'schoolId classId sectionId subjectId teacherId title description maxMarks dueDate attachmentUrl status', 'title description status', { include: { class: true, subject: true, submissions: true } }),
+  'submissions': def('submission', 'schoolId assignmentId studentId content attachmentUrl status marks feedback submittedAt gradedAt', 'status feedback', { include: { student: true, assignment: true } }),
+  'announcements': def('announcement', 'schoolId title body audience classId status priority publishedAt expiresAt createdById', 'title body audience status'),
+  'notifications': def('notification', 'schoolId userId title body type channel isRead readAt link', 'title body type'),
+  'books': def('book', 'schoolId title author isbn publisher category edition price totalCopies', 'title author isbn category', { include: { copies: true } }),
+  'book-copies': def('bookCopy', 'schoolId bookId barcode status condition shelfLocation', 'barcode status shelfLocation', { include: { book: true } }),
+  'book-issues': def('bookIssue', 'schoolId bookCopyId studentId employeeId issuedAt dueDate returnedAt status fineAmount', 'status', { include: { bookCopy: { include: { book: true } }, student: true, employee: true } }),
+  'vehicles': def('vehicle', 'schoolId registrationNumber type make model capacity driverId status insuranceExpiry', 'registrationNumber type make model', { include: { driver: true } }),
+  'drivers': def('driver', 'schoolId firstName lastName phone licenseNumber licenseExpiry status', 'firstName lastName phone licenseNumber'),
+  'routes': def('route', 'schoolId name vehicleId startPoint endPoint distanceKm monthlyFee isActive', 'name startPoint endPoint', { include: { vehicle: true, stops: { orderBy: { sequence: 'asc' } } } }),
+  'route-stops': def('routeStop', 'schoolId routeId name sequence pickupTime dropTime address', 'name address'),
+  'transport-allocations': def('transportAllocation', 'schoolId studentId routeId routeStopId status startDate endDate', 'status', { include: { student: true, route: true, routeStop: true } }),
+  'assets': def('asset', 'schoolId name assetCode category location purchaseDate purchasePrice condition status assignedToId', 'name assetCode category location'),
+  'inventory-items': def('inventoryItem', 'schoolId name sku category unit quantity reorderLevel unitPrice location', 'name sku category location'),
+  'stock-movements': def('stockMovement', 'schoolId inventoryItemId type quantity reason reference createdById', 'type reason reference', { softDelete: false }),
+  'suppliers': def('supplier', 'schoolId name contactPerson email phone address gstNumber', 'name contactPerson email phone'),
+  'purchase-records': def('purchaseRecord', 'schoolId supplierId title amount quantity purchaseDate invoiceNumber status notes', 'title invoiceNumber status'),
+  'certificates': def('certificate', 'schoolId studentId templateId type certificateNumber title body issuedAt issuedById status', 'type certificateNumber title', { include: { student: true, template: true } }),
+  'certificate-templates': def('certificateTemplate', 'schoolId name type bodyTemplate signatoryName signatoryTitle isActive', 'name type'),
+  'admissions': def('admission', 'schoolId enquiryId studentId firstName lastName dateOfBirth gender parentName parentEmail parentPhone classId sectionId academicYearId previousSchool status rejectionReason appliedAt reviewedById', 'firstName lastName parentName parentEmail status'),
+  'enquiries': def('enquiry', 'schoolId parentName studentName email phone classInterested source message status followUpDate', 'parentName studentName email phone status'),
+  'visitors': def('visitor', 'schoolId name phone email purpose whomToMeet checkInAt checkOutAt status idProofType', 'name phone purpose whomToMeet'),
+  'documents': def('document', 'schoolId ownerType ownerId uploadedById fileName originalName mimeType sizeBytes storageKey url category', 'fileName originalName category'),
+  'audit-logs': def('auditLog', 'schoolId userId action resource resourceId method path ipAddress', 'action resource method path', { softDelete: false }),
+  'lesson-plans': def('lessonPlan', 'schoolId teacherId classId sectionId subjectId title objectives content date status', 'title status'),
+  'syllabus': def('syllabus', 'schoolId classId subjectId academicYearId title description chapters', 'title description'),
+  'events': def('event', 'schoolId title description type startAt endAt location audience createdById', 'title type location'),
+};
